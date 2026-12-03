@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS questions(
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS ws_answers(
   id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, worksheet_id TEXT, payload TEXT, ts INTEGER);
+CREATE TABLE IF NOT EXISTS ws_partial(
+  chat_id INTEGER, worksheet_id TEXT, answers TEXT, ts INTEGER, PRIMARY KEY(chat_id, worksheet_id));
 CREATE TABLE IF NOT EXISTS broadcasts(
   id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER, audience TEXT, payload TEXT,
   total INTEGER, sent INTEGER DEFAULT 0, failed INTEGER DEFAULT 0, ts INTEGER);
@@ -129,6 +131,17 @@ class DB:
 
     def set_setting(self, key: str, value) -> None:
         self._q("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, json.dumps(value, ensure_ascii=False)))
+
+    def get_partial(self, chat_id: int, worksheet_id: str) -> list[str]:
+        r = self._q("SELECT answers FROM ws_partial WHERE chat_id=? AND worksheet_id=?", (chat_id, worksheet_id)).fetchone()
+        return json.loads(r[0]) if r else []
+
+    def set_partial(self, chat_id: int, worksheet_id: str, answers: list[str]) -> None:
+        self._q("INSERT OR REPLACE INTO ws_partial VALUES(?,?,?,?)",
+                (chat_id, worksheet_id, json.dumps(answers, ensure_ascii=False), int(time.time())))
+
+    def clear_partial(self, chat_id: int, worksheet_id: str) -> None:
+        self._q("DELETE FROM ws_partial WHERE chat_id=? AND worksheet_id=?", (chat_id, worksheet_id))
 
     def add_ws_answers(self, chat_id: int, worksheet_id: str, payload: dict) -> None:
         self._q("INSERT INTO ws_answers(chat_id,worksheet_id,payload,ts) VALUES(?,?,?,?)",

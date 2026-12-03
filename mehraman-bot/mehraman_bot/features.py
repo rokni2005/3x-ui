@@ -186,7 +186,7 @@ class CourseMixin:
         return [Msg(r, c) for r, c in self.db.history(chat_id, n)]
 
     # ───────────── تمرین تعاملی ─────────────
-    def ws_start(self, chat_id: int, wid: str) -> None:
+    def ws_start(self, chat_id: int, wid: str, fresh: bool = False) -> None:
         ws = self.content.worksheets.get(wid)
         u = self.db.user(chat_id)
         if not ws:
@@ -198,21 +198,72 @@ class CourseMixin:
             self.client.typing(chat_id)
             if not self.ensure_questions(ws):
                 return self.say(chat_id, self.m("ws_not_ready"), self._menu())
-        self.db.set_state(chat_id, "ws_run", {"id": wid, "i": 0, "a": []})
-        self.say(chat_id, f"✍️ {ws.title}\n{len(ws.questions)} پرسش کوتاه دارد؛ هر کدام را که آماده شدید بنویسید.")
-        self._ws_ask(chat_id, ws, 0)
+        if fresh:
+            self.db.clear_partial(chat_id, wid)
+        answers = self.db.get_partial(chat_id, wid)[: len(ws.questions)]
+        n = len(ws.questions)
+        if len(answers) >= n:  # همه‌ی پرسش‌ها جواب داده شده ولی جمع‌بندی انجام نشده
+            self.db.set_state(chat_id)
+            return self._ws_feedback(chat_id, ws, answers)
+        self.db.set_state(chat_id, "ws_run", {"id": wid, "i": len(answers), "a": answers})
+        if answers:
+            self.say(chat_id, f"✍️ {ws.title}\nپاسخ‌های قبلی‌تان ({len(answers)} از {n}) محفوظ است؛ از پرسش {len(answers) + 1} ادامه می‌دهیم 🌿",
+                     inline_keyboard([[("🔄 شروع از اول", f"wsfresh:{wid}")]]))
+        else:
+            self.say(chat_id, f"✍️ {ws.title}\n{n} پرسش دارد؛ هر کدام را که آماده شدید بنویسید. "
+                     "بعد از هر پاسخ بازخورد کوتاهی می‌دهم، و اگر درباره‌ی پرسش‌ها سؤالی داشتید همان‌جا بپرسید.")
+        self._ws_ask(chat_id, ws, len(answers))
 
     def _ws_ask(self, chat_id: int, ws: Worksheet, i: int) -> None:
         self.say(chat_id, f"({i + 1}/{len(ws.questions)}) {ws.questions[i]}",
-                 inline_keyboard([[("⏭ رد کردن", "wsskip:1"), ("⏸ ترک تمرین", "wsquit:1")]]))
+                 inline_keyboard([[("⏭ رد کردن", "wsskip:1"), ("⏸ ادامه بعداً", "wsquit:1")]]))
 
     def ws_answer(self, chat_id: int, text: str, data: dict) -> None:
         ws = self.content.worksheets.get(data.get("id", ""))
         if not ws:
             self.db.set_state(chat_id)
             return self.say(chat_id, self.m("error"), self._menu())
-        data["a"].append(text.strip())
+        i = len(data["a"])
+        text = text.strip()
+        kind, reply, refer = self._ws_turn(chat_id, ws, i, text, data["a"])
+        if kind == "q":  # سؤال درباره‌ی کاربرگ: پاسخ بده و همان پرسش را دوباره بپرس
+            self.say(chat_id, reply, inline_keyboard([[("🤝 ارتباط با مشاور", "refer:start")]]) if refer else None)
+            return self._ws_ask(chat_id, ws, i)
+        data["a"].append(text)
+        self.db.set_partial(chat_id, ws.id, data["a"])
+        if reply:
+            self.say(chat_id, reply, inline_keyboard([[("🤝 ارتباط با مشاور", "refer:start")]]) if refer else None)
         self._ws_next(chat_id, ws, data)
+
+    def _ws_turn(self, chat_id: int, ws: Worksheet, i: int, text: str, prev: list[str]):
+        """پیام کاربر در حین کاربرگ: پاسخ (بازخورد کوتاه) یا سؤال (پاسخ‌گویی). ← (kind, متن، ارجاع؟)"""
+        if re.fullmatch(r"[\d۰-۹٠-٩\s/.,٫]{1,8}", text):  # پاسخ عددی (نمره): فقط تأیید
+            return "a", "ثبت شد ✅", False
+        u = self.db.user(chat_id)
+        st = self.content.station_by_id(ws.station) or self._station(u)
+        hits = self.kb.search(f"{ws.questions[i]} {text}", k=3, boost_terms=(st.keywords if st else []),
+                              max_station=self.max_station(u), prefer_station=(st.order if st else None))
+        recent = "\n".join(f"پرسش: {ws.questions[j]}\nپاسخ: {a or '(رد شد)'}" for j, a in enumerate(prev) if j >= len(prev) - 4)
+        prompt = build_user_prompt(
+            "کاربر در حال حل یک کاربرگ دوره است و پیامی فرستاده. نخست تشخیص بده پیام او «پاسخ به پرسش فعلی» است یا «سؤال/درخواست توضیح» درباره‌ی کاربرگ یا مفهومی از دوره.\n"
+            "• اگر پاسخ است: خط اول فقط [[A]] باشد، سپس بازخورد کوتاه (دو تا چهار جمله): از نکته‌ی مشخصی در پاسخ قدردانی کن؛ "
+            "اگر پاسخ کلی، ناقص یا خلاف مفهوم ایستگاه بود، ملایم و بدون سرزنش راهنمایی کن و در صورت نیاز یک جمله‌ی نمونه بده؛ "
+            "پرسش بعدی را خودت نپرس.\n"
+            "• اگر سؤال است: خط اول فقط [[Q]] باشد، سپس روشن و کوتاه پاسخ بده و در پایان بگو وقتی آماده بود پاسخ پرسش فعلی را بنویسد.\n"
+            f"\n<متن_کاربرگ>\n{(ws.source_text or '')[:4500]}\n</متن_کاربرگ>\n"
+            f"\nپاسخ‌های اخیر:\n{recent or '-'}\n\nپرسش فعلی ({i + 1}/{len(ws.questions)}): {ws.questions[i]}\n\nپیام کاربر: {text}", hits)
+        self.client.typing(chat_id)
+        try:
+            out = self.llm.generate(self.sys_prompt(u, st), [Msg("user", prompt)], 900)
+        except LLMError as e:
+            log.warning("LLM failed (ws turn): %s", e)
+            return "a", "", False  # پاسخ را بدون بازخورد ثبت کن تا پیشرفت کاربر از دست نرود
+        refer = REFER_MARK in out
+        kind = "q" if "[[Q]]" in out else "a"
+        out = out.replace(REFER_MARK, "").replace("[[Q]]", "").replace("[[A]]", "").strip()
+        if kind == "q" and not out:
+            return "a", "", False
+        return kind, out, refer
 
     def ws_skip(self, chat_id: int) -> None:
         state, data = self.db.state(chat_id)
@@ -220,6 +271,7 @@ class CourseMixin:
         if not ws:
             return
         data["a"].append("")
+        self.db.set_partial(chat_id, ws.id, data["a"])
         self._ws_next(chat_id, ws, data)
 
     def _ws_next(self, chat_id: int, ws: Worksheet, data: dict) -> None:
@@ -252,11 +304,13 @@ class CourseMixin:
         except LLMError as e:
             log.warning("LLM failed (worksheet feedback): %s", e)
             self.db.add_ws_answers(chat_id, ws.id, {"q": ws.questions, "a": answers, "feedback": ""})
+            self.db.clear_partial(chat_id, ws.id)
             self.db.mark_done(chat_id, ws.station, ws.id, "done")
             return self.say(chat_id, self.m("ws_saved_no_feedback"), self._menu())
         need_refer = REFER_MARK in out
         out = out.replace(REFER_MARK, "").strip() or self.m("error")
         self.db.add_ws_answers(chat_id, ws.id, {"q": ws.questions, "a": answers, "feedback": out})
+        self.db.clear_partial(chat_id, ws.id)
         self.db.mark_done(chat_id, ws.station, ws.id, "done")
         self.db.add_history(chat_id, "user", f"[کاربرگ «{ws.title}»]\n{qa}"[:3000])
         self.db.add_history(chat_id, "assistant", out)
@@ -264,3 +318,32 @@ class CourseMixin:
         if need_refer:
             rows.insert(0, [("🤝 ارتباط با مشاور", "refer:start")])
         self.say(chat_id, "✅ تمرین ثبت شد.\n\n" + out, inline_keyboard(rows))
+
+    # ───────────── خلاصه‌ی ایستگاه ─────────────
+    def cmd_summary(self, chat_id: int) -> None:
+        u = self.db.user(chat_id)
+        st = self._station(u)
+        if not st:
+            return self.say(chat_id, self.m("no_course"), self._menu())
+        if self.locked(u, st.order):
+            return self.say_locked(chat_id)
+        body = self._station_text(st.order)
+        if not body:
+            return self.say(chat_id, self.m("summary_none"), self._menu())
+        key = f"summary:{st.order}:{len(body)}"
+        text = self.db.get_setting(key, "")
+        if not text:
+            self.client.typing(chat_id)
+            prompt = ("متن کامل ایستگاه زیر را برای مخاطبی که می‌خواهد مرور کند، خلاصه کن: عنوان کوتاه، سپس بخش‌بندی روشن "
+                      "(هر بخش یک تیتر کوتاه و چند خط)، مفاهیم و جمله‌های کلیدی، و در پایان «تمرین‌های این ایستگاه» در دو سه خط. "
+                      "زبان ساده و گرم، حدود ۲۰ تا ۳۰ خط، بدون [[REFER]]، بدون اشاره به «متن» یا «سند».\n\n"
+                      f"ایستگاه {st.order}: {st.name}\n{body[:14000]}")
+            try:
+                text = self.llm.generate(self.sys_prompt(u, st), [Msg("user", prompt)], 2200).replace(REFER_MARK, "").strip()
+            except LLMError as e:
+                log.warning("LLM failed (summary): %s", e)
+                return self.say(chat_id, self.m("llm_error"), self._menu())
+            if text:
+                self.db.set_setting(key, text)
+        self.say(chat_id, f"📄 خلاصه‌ی ایستگاه {st.order}: {st.name}\n\n{text}",
+                 inline_keyboard([[("📝 تمرین امروز", "practice:1"), ("🗣 پرسش دارم", "askmore:1")]]))

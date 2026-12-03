@@ -171,3 +171,46 @@ def test_non_admin_cannot_use_new_panel_actions(env):
     bot.handle_update(cb(5, "adm:paidadd"))
     bot.handle_update(cb(5, "adm:stt:6:r"))
     assert bot.db.state(5)[0] == ""
+
+
+def _mk_ws(bot, n=3):
+    (bot.cfg.content_dir / "worksheets" / "s03-r.yaml").write_text(yaml.safe_dump({
+        "id": "s03-r", "station": "s03", "title": "ادامه", "steps": [], "source_text": "متن",
+        "questions": [f"پرسش {i}؟" for i in range(1, n + 1)]}, allow_unicode=True), encoding="utf-8")
+    bot.content.reload()
+
+
+def test_worksheet_feedback_question_and_resume(env):
+    bot, client, llm = env
+    onboard(bot, 5, station=3)
+    _mk_ws(bot, 3)
+    bot.handle_update(cb(5, "wsrun:s03-r"))
+    llm.reply = "[[A]]\nآفرین، نکته‌ی خوبی بود."
+    bot.handle_update(msg(5, "پاسخ اول من"))
+    assert any("نکته‌ی خوبی" in s[1] for s in client.sent if s[0] == 5) and "(2/3)" in client.last(5)[1]
+    llm.reply = "[[Q]]\nیعنی اینطور است."
+    bot.handle_update(msg(5, "منظور از این پرسش چیست؟"))
+    assert "(2/3)" in client.last(5)[1] and len(bot.db.get_partial(5, "s03-r")) == 1  # جلو نرفت
+    bot.handle_update(msg(5, "۴"))  # پاسخ عددی بدون مدل
+    assert "(3/3)" in client.last(5)[1]
+    bot.handle_update(msg(5, "📝 تمرین امروز"))  # بیرون رفتن
+    assert bot.db.state(5)[0] == ""
+    assert "از پرسش 3" in str(client.last(5)[2])
+    bot.handle_update(cb(5, "wsrun:s03-r"))
+    assert "(3/3)" in client.last(5)[1] and "محفوظ" in client.sent[-2][1]
+    bot.handle_update(cb(5, "wsfresh:s03-r"))
+    assert "(1/3)" in client.last(5)[1]
+
+
+def test_station_summary(env):
+    bot, client, llm = env
+    onboard(bot, 1, station=3)
+    bot.handle_update(cb(1, "summary:1"))
+    assert "هنوز" in client.last(1)[1]
+    add_station_text(bot, client, 3, "مفهوم یک. مفهوم دو.")
+    llm.reply = "خلاصه‌ی آزمایشی"
+    bot.handle_update(cb(1, "summary:1"))
+    assert "خلاصه‌ی آزمایشی" in client.last(1)[1]
+    n = len(llm.calls)
+    bot.handle_update(cb(1, "summary:1"))
+    assert len(llm.calls) == n  # از کش

@@ -129,7 +129,7 @@ class Bot(AdminMixin, CourseMixin):
                   "/practice": self.cmd_practice, "/stations": self.cmd_stations,
                   "/counselor": self.cmd_counselor, "/about": self.cmd_about, "/help": self.cmd_help,
                   "/reminder": lambda c: self.cmd_reminder(c, arg.strip()),
-                  "/done": self.cmd_done_latest, "/reset": self.cmd_reset, "/daily": self.cmd_daily}
+                  "/done": self.cmd_done_latest, "/reset": self.cmd_reset, "/daily": self.cmd_daily, "/summary": self.cmd_summary}
         by_btn = {BTN_PRACTICE: self.cmd_practice, BTN_MAP: self.cmd_profile, BTN_COUNSELOR: self.cmd_counselor,
                   BTN_REMINDER: lambda c: self.cmd_reminder(c, ""), BTN_ABOUT: self.cmd_about,
                   BTN_ASK: lambda c: self.say(c, self.m("ask_prompt"), MENU)}
@@ -203,6 +203,10 @@ class Bot(AdminMixin, CourseMixin):
             return self.say(chat_id, self.m("ask_prompt"), MENU)
         if kind == "wsrun":
             return self.ws_start(chat_id, val)
+        if kind == "wsfresh":
+            return self.ws_start(chat_id, val, fresh=True)
+        if kind == "summary":
+            return self.cmd_summary(chat_id)
         if kind == "wsskip":
             return self.ws_skip(chat_id)
         if kind == "wsquit":
@@ -283,7 +287,8 @@ class Bot(AdminMixin, CourseMixin):
         if tasks:
             lines.append("\n📌 کارهای این هفته:\n" + "\n".join(f"• {t}" for t in tasks))
         kb = inline_keyboard([[("📝 تمرین امروز", "practice:1"), ("🗣 پرسش روز", "daily:1")],
-                              [("🔄 تغییر ایستگاه", "st:0"), ("➡️ ایستگاه بعد", "nextst:1")]])
+                              [("📄 خلاصه‌ی ایستگاه", "summary:1"), ("🔄 تغییر ایستگاه", "st:0")],
+                              [("➡️ ایستگاه بعد", "nextst:1")]])
         self.say(chat_id, "\n".join(lines), kb)
 
     def cmd_stations(self, chat_id: int) -> None:
@@ -373,7 +378,9 @@ class Bot(AdminMixin, CourseMixin):
             rows = [[("✅ انجام دادم", f"done:{w.id}")],
                     [("🔁 تمرین دیگر", f"more:{w.id}"), ("❓ سؤال دارم", "askmore:1")]]
             if w.questions or w.source_text:
-                rows.insert(0, [("✍️ حل تمرین همین‌جا (با بازخورد)", f"wsrun:{w.id}")])
+                part = len(self.db.get_partial(chat_id, w.id))
+                label = f"✍️ ادامه‌ی تمرین (از پرسش {part + 1})" if part else "✍️ حل تمرین همین‌جا (با بازخورد)"
+                rows.insert(0, [(label, f"wsrun:{w.id}")])
             kb = inline_keyboard(rows)
             if not w.attachments:
                 return self.say(chat_id, text, kb)
