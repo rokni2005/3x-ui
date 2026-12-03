@@ -15,10 +15,11 @@ from .config import Config
 from .admin_panel import BTN_ADMIN, AdminMixin
 from .content import Content, Station, validate_data
 from .db import DB
+from .features import CourseMixin
 from .ingest import to_markdown
 from .knowledge import KnowledgeBase
 from .llm import LLM, LLMError, Msg
-from .persona import build_system_prompt, build_user_prompt
+from .persona import build_user_prompt
 from .textutil import tokens
 
 log = logging.getLogger(__name__)
@@ -40,7 +41,7 @@ ADMIN_CMDS = {"/stats", "/reload", "/sources", "/delknowledge", "/adminhelp"}
 HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
 
-class Bot(AdminMixin):
+class Bot(AdminMixin, CourseMixin):
     def __init__(self, cfg: Config, client: BaleClient, db: DB, content: Content,
                  kb: KnowledgeBase, llm: LLM):
         self.cfg, self.client, self.db, self.content, self.kb, self.llm = cfg, client, db, content, kb, llm
@@ -51,6 +52,9 @@ class Bot(AdminMixin):
         if markup is MENU and self.is_admin(chat_id):
             markup = ADMIN_MENU
         self.client.send_message(chat_id, text, markup)
+
+    def _menu(self):
+        return MENU
 
     def is_admin(self, chat_id: int) -> bool:
         return chat_id in self.cfg.admin_ids
@@ -91,9 +95,13 @@ class Bot(AdminMixin):
             media = extract_media(msg)
             if media and media["kind"] != "text":
                 state, data = self.db.state(chat_id)
-                if state in ("adm_b_msg", "adm_w_steps"):
+                is_text_doc = (state == "adm_w_steps" and media["kind"] == "document"
+                               and (media.get("text") or "").startswith("/text"))
+                if state in ("adm_b_msg", "adm_w_steps") and not is_text_doc:
                     return self.admin_state_media(chat_id, media, state, data)
         if msg.get("document"):
+            if self.is_admin(chat_id) and self.admin_document(chat_id, msg):
+                return
             return self._on_document(chat_id, msg)
         text = (msg.get("text") or "").strip()
         if not text:
@@ -121,7 +129,7 @@ class Bot(AdminMixin):
                   "/practice": self.cmd_practice, "/stations": self.cmd_stations,
                   "/counselor": self.cmd_counselor, "/about": self.cmd_about, "/help": self.cmd_help,
                   "/reminder": lambda c: self.cmd_reminder(c, arg.strip()),
-                  "/done": self.cmd_done_latest, "/reset": self.cmd_reset}
+                  "/done": self.cmd_done_latest, "/reset": self.cmd_reset, "/daily": self.cmd_daily}
         by_btn = {BTN_PRACTICE: self.cmd_practice, BTN_MAP: self.cmd_profile, BTN_COUNSELOR: self.cmd_counselor,
                   BTN_REMINDER: lambda c: self.cmd_reminder(c, ""), BTN_ABOUT: self.cmd_about,
                   BTN_ASK: lambda c: self.say(c, self.m("ask_prompt"), MENU)}
@@ -137,6 +145,10 @@ class Bot(AdminMixin):
             return
         if state == "refer":
             return self._referral_answer(chat_id, text, data)
+        if state == "daily":
+            return self.daily_answer(chat_id, text, data)
+        if state == "ws_run":
+            return self.ws_answer(chat_id, text, data)
         if state == "reminder_custom":
             self.db.set_state(chat_id)
             return self.cmd_reminder(chat_id, text)
@@ -182,6 +194,20 @@ class Bot(AdminMixin):
             return self.cmd_profile(chat_id)
         if kind == "practice":
             return self.cmd_practice(chat_id)
+        if kind == "daily":
+            return self.cmd_daily(chat_id)
+        if kind == "dailyskip":
+            self.db.set_state(chat_id)
+            return self.say(chat_id, self.m("daily_skip"), MENU)
+        if kind == "askmore":
+            return self.say(chat_id, self.m("ask_prompt"), MENU)
+        if kind == "wsrun":
+            return self.ws_start(chat_id, val)
+        if kind == "wsskip":
+            return self.ws_skip(chat_id)
+        if kind == "wsquit":
+            self.db.set_state(chat_id)
+            return self.say(chat_id, self.m("ws_quit"), MENU)
 
     # ───────────── شروع و پروفایل ─────────────
     def cmd_start(self, chat_id: int) -> None:
@@ -197,7 +223,8 @@ class Bot(AdminMixin):
             return self.say(chat_id, self.m("no_course"), MENU)
         rows, row = [], []
         for s in c.stations:
-            row.append((f"{s.order}. {s.name}", f"st:{s.order}"))
+            lock = "🔒 " if self.locked(self.db.user(chat_id), s.order) else ""
+            row.append((f"{lock}{s.order}. {s.name}", f"st:{s.order}"))
             if len(row) == 2:
                 rows.append(row)
                 row = []
@@ -213,6 +240,8 @@ class Bot(AdminMixin):
         st = c.by_order(order)
         if not st:
             return self.say(chat_id, self.m("course_finished"), MENU)
+        if self.locked(u, order):
+            return self.say_locked(chat_id)
         first_time = not u["course_id"]
         self.db.update_user(chat_id, course_id=c.id, station_order=order)
         self.say(chat_id, self.m("station_set", station=st.name, subtitle=st.subtitle))
@@ -221,10 +250,16 @@ class Bot(AdminMixin):
         self.cmd_profile(chat_id)
 
     def _ask_reminder(self, chat_id: int) -> None:
-        self.say(chat_id, self.m("ask_reminder"), inline_keyboard([
-            [("🌅 ۸ صبح", "rm:08:00"), ("🌤 ۱۸ عصر", "rm:18:00")],
-            [("🌙 ۲۰:۳۰", "rm:20:30"), ("🌌 ۲۲ شب", "rm:22:00")],
-            [("⏱ ساعت دلخواه", "rmc:1"), ("نمی‌خواهم", "rm:off")]]))
+        rows, row = [], []
+        for t in self.reminder_options():
+            row.append((f"⏰ {t}", f"rm:{t}"))
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        rows.append([("⏱ ساعت دلخواه", "rmc:1"), ("نمی‌خواهم", "rm:off")])
+        self.say(chat_id, self.m("ask_reminder"), inline_keyboard(rows))
 
     def cmd_profile(self, chat_id: int) -> None:
         u = self.db.user(chat_id)
@@ -243,11 +278,12 @@ class Bot(AdminMixin):
             lines.append(f"تمرین‌های این ایستگاه: {len(done & {w.id for w in ws})} از {len(ws)} انجام شده")
         lines.append(f"کل تمرین‌های انجام‌شده: {self.db.total_done(chat_id)}")
         lines.append("یادآوری روزانه: " + (u["reminder_time"] if u["reminder_time"] else "خاموش"))
+        lines.append("دسترسی: " + ("دوره‌ی کامل ✅" if self.is_paid(u) else f"بخش رایگان (ایستگاه ۱ تا {self.free_max()})"))
         tasks = st.weekly_tasks
         if tasks:
             lines.append("\n📌 کارهای این هفته:\n" + "\n".join(f"• {t}" for t in tasks))
-        kb = inline_keyboard([[("📝 تمرین امروز", "practice:1"), ("🔄 تغییر ایستگاه", "st:0")],
-                              [("➡️ ایستگاه بعد", "nextst:1")]])
+        kb = inline_keyboard([[("📝 تمرین امروز", "practice:1"), ("🗣 پرسش روز", "daily:1")],
+                              [("🔄 تغییر ایستگاه", "st:0"), ("➡️ ایستگاه بعد", "nextst:1")]])
         self.say(chat_id, "\n".join(lines), kb)
 
     def cmd_stations(self, chat_id: int) -> None:
@@ -257,7 +293,7 @@ class Bot(AdminMixin):
             return self.say(chat_id, self.m("no_course"), MENU)
         lines = [f"🧭 ایستگاه‌های «{c.title}»\n"]
         for s in c.stations:
-            mark = "✅" if s.order < u["station_order"] else "📍" if s.order == u["station_order"] else "▫️"
+            mark = "🔒" if self.locked(u, s.order) else "✅" if s.order < u["station_order"] else "📍" if s.order == u["station_order"] else "▫️"
             lines.append(f"{mark} {s.order}. {s.name}" + (f" — {s.subtitle}" if s.subtitle else ""))
         self.say(chat_id, "\n".join(lines), inline_keyboard([[("🔄 تغییر ایستگاه من", "st:0")]]))
 
@@ -300,9 +336,15 @@ class Bot(AdminMixin):
                 st = self._station(u)
                 text = self.m("reminder", name=u["name"] or "", station=st.name if st else "")
                 try:
+                    if st and self.locked(u, st.order):  # دسترسی لغو شده/ایستگاه قفل: یادآوری نفرست
+                        continue
                     self.say(u["chat_id"], text)
-                    # پیام روزانه‌ی دوره: کاربرگ/تمرین بعدیِ ایستگاه کاربر خودکار فرستاده می‌شود
-                    self.cmd_practice(u["chat_id"])
+                    # ارزیابی روزانه: پرسش مرور از محتوای ایستگاه (قابل خاموش‌شدن در تنظیمات)
+                    if self.db.get_setting("daily_question", True):
+                        self.cmd_daily(u["chat_id"])
+                    # کاربرگ/تمرین بعدیِ ایستگاه کاربر (قابل خاموش‌شدن در تنظیمات)
+                    if self.db.get_setting("daily_worksheet", True):
+                        self.cmd_practice(u["chat_id"])
                     sent += 1
                 except Exception:
                     log.warning("daily send failed for %s", u["chat_id"])
@@ -314,11 +356,13 @@ class Bot(AdminMixin):
         st = self._station(u)
         if not st:
             return self.say(chat_id, self.m("no_course"), MENU)
+        if self.locked(u, st.order):
+            return self.say_locked(chat_id)
         done = self.db.done_ids(chat_id, st.id)
         todo = [w for w in self.content.worksheets_for(st) if w.id not in done and w.id != skip]
         if todo:
             w = todo[0]
-            steps = "\n".join(f"{i}. {s}" for i, s in enumerate(w.steps, 1))
+            steps = "\n".join(f"{i}. {s}" for i, s in enumerate(w.steps, 1)) if not w.source_text else ""
             text = f"📝 {w.title}\n⏱ حدود {w.minutes} دقیقه\n"
             if w.purpose:
                 text += f"\n🎯 {w.purpose}\n"
@@ -326,9 +370,11 @@ class Bot(AdminMixin):
                 text += f"\n{steps}"
             if w.reflection:
                 text += f"\n\n💭 {w.reflection}"
-            kb = inline_keyboard([
-                [("✅ انجام دادم", f"done:{w.id}")],
-                [("🔁 تمرین دیگر", f"more:{w.id}"), ("❓ سؤال دارم", "profile:1")]])
+            rows = [[("✅ انجام دادم", f"done:{w.id}")],
+                    [("🔁 تمرین دیگر", f"more:{w.id}"), ("❓ سؤال دارم", "askmore:1")]]
+            if w.questions or w.source_text:
+                rows.insert(0, [("✍️ حل تمرین همین‌جا (با بازخورد)", f"wsrun:{w.id}")])
+            kb = inline_keyboard(rows)
             if not w.attachments:
                 return self.say(chat_id, text, kb)
             self.say(chat_id, text)
@@ -346,13 +392,13 @@ class Bot(AdminMixin):
                  inline_keyboard([[("✅ انجام دادم", "done:gen")], [("🔁 یک تمرین دیگر", "more:gen")]]))
 
     def _generate_practice(self, user, st: Station) -> str:
-        hits = self.kb.search(f"{st.name} {st.subtitle} {st.summary}", k=4, boost_terms=st.keywords)
+        hits = self.kb.search(f"{st.name} {st.subtitle} {st.summary}", k=4, boost_terms=st.keywords,
+                              max_station=self.max_station(user), prefer_station=st.order)
         prompt = build_user_prompt(
             f"برای ایستگاه «{st.name}» ({st.subtitle}) یک تمرین کوتاه، عملی و ۵ تا ۱۰ دقیقه‌ای برای امروز بساز. "
             "در سه تا پنج گام شماره‌دار، با زبان ساده و خانه‌مانند، بدون نقل مستقیم از مواد مرجع.", hits)
         try:
-            out = self.llm.generate(build_system_prompt(self.content.persona, st, user["name"]),
-                                    [Msg("user", prompt)], 600)
+            out = self.llm.generate(self.sys_prompt(user, st), [Msg("user", prompt)], 900)
         except LLMError as e:
             log.warning("LLM failed (practice): %s", e)  # مثلاً 429 = سهمیه‌ی مدل تمام شده
             return self.m("llm_error")
@@ -398,22 +444,23 @@ class Bot(AdminMixin):
             return self.say(chat_id, self.content.safety.get("emergency_message", self.m("error")),
                             inline_keyboard([[("🤝 ارتباط با مشاور", "refer:start")]]))
         n = self.db.bump_usage(chat_id, self.today())
-        if n > self.cfg.daily_question_limit:
+        if n > self.q_limit():
             return self.say(chat_id, self.m("limit_reached"), MENU)
         st = self._station(u)
         self.db.add_question_stat(u["station_order"])
-        hits = self.kb.search(text, k=5, boost_terms=(st.keywords if st else []))
+        hits = self.kb.search(text, k=6, boost_terms=(st.keywords if st else []),
+                              max_station=self.max_station(u), prefer_station=(st.order if st else None))
+        if st and len(hits) < 8:  # زمینه‌ی ایستگاه فعلی کاربر هم همراه باشد
+            hits = hits + self.kb.station_chunks(st.order, 2, hits)
         smalltalk = len(tokens(text)) < 2
-        weak = (not hits) or hits[0].score < self.cfg.min_retrieval_score
-        if weak and not smalltalk and self.cfg.min_retrieval_score > 0 and sres.level != "refer":
-            self.db.add_unanswered(text)
-            return self.say(chat_id, self.m("out_of_scope"),
-                            inline_keyboard([[("🤝 ارتباط با مشاور", "refer:start")]]))
+        weak = (not hits) or max(h.score for h in hits) < self.cfg.min_retrieval_score
+        if weak and not smalltalk:
+            self.db.add_unanswered(text)  # فقط برای گزارش خلأ محتوایی؛ دیگر مانع پاسخ نمی‌شود
         self.client.typing(chat_id)
-        history = [Msg(r, c) for r, c in self.db.history(chat_id, 6)]
+        history = [Msg(r, c) for r, c in self.db.history(chat_id, 8)]
         history.append(Msg("user", build_user_prompt(text, [] if smalltalk else hits)))
         try:
-            out = self.llm.generate(build_system_prompt(self.content.persona, st, u["name"]), history, 700)
+            out = self.llm.generate(self.sys_prompt(u, st), history, 1200)
         except LLMError as e:
             log.warning("LLM failed (question): %s", e)  # مثلاً 429 = سهمیه‌ی مدل تمام شده
             return self.say(chat_id, self.m("llm_error"), MENU)

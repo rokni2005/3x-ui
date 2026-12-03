@@ -51,6 +51,7 @@ def main() -> int:
         return 0
 
     start_scheduler(bot)
+    bot.ensure_questions_async()  # کاربرگ‌های بدون پرسش را در پس‌زمینه به تمرین تعاملی تبدیل کن
     offset = None
     log.info("bot started")
     while True:

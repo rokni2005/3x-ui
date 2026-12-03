@@ -27,6 +27,9 @@ CREATE TABLE IF NOT EXISTS unanswered(
   id INTEGER PRIMARY KEY AUTOINCREMENT, question TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS questions(
   id INTEGER PRIMARY KEY AUTOINCREMENT, station_order INTEGER, ts INTEGER);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS ws_answers(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, worksheet_id TEXT, payload TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS broadcasts(
   id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER, audience TEXT, payload TEXT,
   total INTEGER, sent INTEGER DEFAULT 0, failed INTEGER DEFAULT 0, ts INTEGER);
@@ -42,6 +45,10 @@ class DB:
         self.lock = threading.RLock()
         with self.lock:
             self.conn.executescript(SCHEMA)
+            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(users)")}
+            if "paid" not in cols:  # مهاجرت: دسترسی کامل (دوره‌ی پولی)
+                self.conn.execute("ALTER TABLE users ADD COLUMN paid INTEGER DEFAULT 0")
+                self.conn.commit()
 
     def _q(self, sql, args=()):
         with self.lock:
@@ -101,6 +108,31 @@ class DB:
             elif not u:
                 missing.append(ref.strip())
         return found, missing
+
+    # ── دسترسی پولی ──
+    def set_paid(self, chat_id: int, paid: bool) -> None:
+        self.ensure_user(chat_id)
+        self.update_user(chat_id, paid=1 if paid else 0)
+
+    def paid_users(self) -> list[sqlite3.Row]:
+        return self._q("SELECT * FROM users WHERE paid=1 ORDER BY created_at").fetchall()
+
+    # ── تنظیمات قابل‌ویرایش توسط ادمین ──
+    def get_setting(self, key: str, default=None):
+        r = self._q("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        if not r:
+            return default
+        try:
+            return json.loads(r[0])
+        except ValueError:
+            return default
+
+    def set_setting(self, key: str, value) -> None:
+        self._q("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, json.dumps(value, ensure_ascii=False)))
+
+    def add_ws_answers(self, chat_id: int, worksheet_id: str, payload: dict) -> None:
+        self._q("INSERT INTO ws_answers(chat_id,worksheet_id,payload,ts) VALUES(?,?,?,?)",
+                (chat_id, worksheet_id, json.dumps(payload, ensure_ascii=False), int(time.time())))
 
     # ── ارسال گروهی ──
     def add_broadcast(self, admin_id: int, audience: str, payload: dict, total: int) -> int:

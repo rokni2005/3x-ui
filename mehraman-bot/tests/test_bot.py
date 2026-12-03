@@ -167,11 +167,12 @@ def test_question_answered_with_context(env):
     assert client.last(5)[1] == "پاسخ آزمایشی"
 
 
-def test_out_of_scope_skips_llm_and_logs(env):
+def test_weak_match_still_answers_and_logs(env):
+    """سختگیری قبلی برداشته شد: حتی بدون مطلب مرتبط، مدل (با قواعد ایمنی) پاسخ می‌دهد؛ خلأ محتوایی فقط ثبت می‌شود."""
     bot, client, llm = env
     onboard(bot)
     bot.handle_update(msg(5, "قیمت بیت کوین و اتریوم چقدر است"))
-    assert not llm.calls
+    assert llm.calls
     assert bot.db.stats(0)["unanswered"]
 
 
@@ -279,7 +280,7 @@ def test_admin_panel_worksheet_wizard_and_knowledge(env):
     bot.handle_update(msg(1, "1. یک جمله از همسر بشنوید\n2. با زبان خودتان بازگو کنید"))
     bot.handle_update(cb(1, "adm:wsave"))
     ws = bot.content.worksheets["s05-ws1"]
-    assert ws.title == "بازتاب یک جمله" and len(ws.steps) == 2
+    assert ws.title == "بازتاب یک جمله" and "یک جمله از همسر بشنوید" in ws.source_text
     # افزودن متن به‌عنوان محتوای پشتیبان
     bot.handle_update(cb(1, "adm:addk"))
     bot.handle_update(msg(1, "حریم خصوصی\nاحترام به حریم همسر مهم است."))

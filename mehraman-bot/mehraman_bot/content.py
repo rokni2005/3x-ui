@@ -8,7 +8,19 @@ from pathlib import Path
 import yaml
 
 
-@dataclass
+# پیام‌های پیش‌فرضِ ویژگی‌های تازه (اگر در messages.yaml نباشند)
+DEFAULT_MESSAGES = {
+    "paid_station": ("این ایستگاه جزو بخش اختصاصی دوره‌ی کامل است 🔒\nایستگاه‌های ۲ تا ۵ برای همه آزاد است؛ "
+                     "برای دسترسی به بقیه‌ی ایستگاه‌ها، کاربرگ‌ها و پاسخ‌گویی کامل، با ادمین مهرمان در ارتباط باشید: @admin_mehreman"),
+    "paid_granted": "🌿 دسترسی دوره‌ی کامل شما فعال شد. از «🧭 نقشه‌ی من» ایستگاه‌های بعدی را انتخاب کنید.",
+    "daily_skip": "باشد برای بعد 🌿 هر وقت خواستید «پرسش روز» را از نقشه‌ی من بزنید.",
+    "ws_quit": "تمرین نیمه‌کاره ماند؛ هر وقت خواستید از «📝 تمرین امروز» ادامه بدهید 🌿",
+    "ws_not_ready": "این تمرین هنوز آماده‌ی حل‌شدن در بازو نیست؛ کمی بعد دوباره امتحان کنید 🙏",
+    "ws_saved_no_feedback": "پاسخ‌هایتان ثبت شد 🌿 الان نتوانستم بازخورد بنویسم؛ کمی بعد دوباره از «تمرین امروز» بزنید.",
+}
+
+
+@dataclass(eq=False)
 class Worksheet:
     id: str
     station: str
@@ -18,6 +30,9 @@ class Worksheet:
     steps: list[str] = field(default_factory=list)
     reflection: str = ""
     attachments: list[dict] = field(default_factory=list)  # [{kind: photo|document|..., file_id, text}]
+    questions: list[str] = field(default_factory=list)  # تمرین تعاملی: پرسش‌هایی که ربات یکی‌یکی می‌پرسد
+    source_text: str = ""  # متن کامل کاربرگ (برای تبدیل به تمرین و ارزیابی)
+    path: Path | None = None
 
 
 @dataclass
@@ -38,6 +53,7 @@ class Course:
     id: str
     title: str
     stations: list[Station]
+    path: Path | None = None
 
     def by_order(self, order: int) -> Station | None:
         return next((s for s in self.stations if s.order == order), None)
@@ -53,7 +69,7 @@ def validate_data(data, kind: str | None = None) -> tuple[str | None, list[str]]
     if not isinstance(data, dict):
         return None, ["ساختار فایل باید یک YAML از نوع «کلید: مقدار» باشد."]
     kind = kind or ("course" if "stations" in data else
-                    "worksheet" if ("steps" in data or "attachments" in data) else None)
+                    "worksheet" if ("steps" in data or "attachments" in data or "questions" in data or "source_text" in data) else None)
     if kind is None:
         return None, ["نوع فایل مشخص نیست: دوره باید کلید stations و کاربرگ باید کلید steps داشته باشد."]
     if kind == "course":
@@ -78,7 +94,7 @@ def validate_data(data, kind: str | None = None) -> tuple[str | None, list[str]]
             if not data.get(k):
                 errs.append(f"کلید «{k}» لازم است.")
         steps, atts = data.get("steps"), data.get("attachments")
-        if not steps and not atts:
+        if not steps and not atts and not data.get("questions") and not data.get("source_text"):
             errs.append("کاربرگ باید گام (steps) یا پیوست (attachments: فایل/عکس) داشته باشد.")
         if steps is not None and (not isinstance(steps, list) or not all(isinstance(x, str) for x in steps)):
             errs.append("steps باید فهرستی از متن‌ها (هر گام یک خط) باشد.")
@@ -129,7 +145,7 @@ class Content:
                         worksheet_ids=[str(w) for w in (s.get("worksheets") or [])])
                 for s in sorted(data["stations"], key=lambda x: int(x["order"]))
             ]
-            self.courses[str(data["id"])] = Course(str(data["id"]), data["title"], stations)
+            self.courses[str(data["id"])] = Course(str(data["id"]), data["title"], stations, p)
         for p in self._yaml_dir("worksheets"):
             try:
                 data = _load_yaml(p)
@@ -144,12 +160,18 @@ class Content:
                 id=str(data["id"]), station=str(data["station"]), title=data["title"],
                 purpose=data.get("purpose", ""), minutes=int(data.get("minutes", 10)),
                 steps=data.get("steps") or [], reflection=data.get("reflection", ""),
-                attachments=data.get("attachments") or [])
+                attachments=data.get("attachments") or [],
+                questions=[str(q) for q in (data.get("questions") or [])],
+                source_text=str(data.get("source_text") or ""))
+            self.worksheets[str(data["id"])].path = p
         pf = self.dir / "persona.md"
         self.persona = pf.read_text(encoding="utf-8") if pf.exists() else ""
         for attr, name in (("messages", "messages.yaml"), ("safety", "safety.yaml")):
             f = self.dir / name
             setattr(self, attr, (_load_yaml(f) or {}) if f.exists() else {})
+        fo = self.dir / "messages_override.yaml"  # ویرایش‌های ادمین از داخل بازو؛ روی messages.yaml اولویت دارد
+        self.overrides = (_load_yaml(fo) or {}) if fo.exists() else {}
+        self.messages = {**DEFAULT_MESSAGES, **self.messages, **self.overrides}
         ff = self.dir / "referral_form.yaml"
         self.referral_form = (_load_yaml(ff) or {}).get("questions", []) if ff.exists() else []
         fq = self.dir / "faq.yaml"
@@ -163,6 +185,41 @@ class Content:
     @property
     def default_course(self) -> Course | None:
         return next(iter(self.courses.values()), None)
+
+    def station_by_id(self, station_id: str) -> Station | None:
+        return next((s for c in self.courses.values() for s in c.stations if s.id == station_id), None)
+
+    def save_override(self, key: str, value) -> None:
+        self.overrides[key] = value
+        (self.dir / "messages_override.yaml").write_text(
+            yaml.safe_dump(self.overrides, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        self.messages[key] = value
+
+    def clear_override(self, key: str) -> None:
+        self.overrides.pop(key, None)
+        (self.dir / "messages_override.yaml").write_text(
+            yaml.safe_dump(self.overrides, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        self.reload()
+
+    def save_course(self, course: Course) -> None:
+        """نوشتن دوباره‌ی فایل دوره پس از ویرایش/افزودن ایستگاه (ادمین)."""
+        data = {"id": course.id, "title": course.title, "stations": []}
+        for s in course.stations:
+            d = {"id": s.id, "order": s.order, "name": s.name, "level": s.level, "subtitle": s.subtitle}
+            if s.summary:
+                d["summary"] = s.summary
+            if s.keywords:
+                d["keywords"] = s.keywords
+            if s.weekly_tasks:
+                d["weekly_tasks"] = s.weekly_tasks
+            if s.worksheet_ids:
+                d["worksheets"] = s.worksheet_ids
+            data["stations"].append(d)
+        path = course.path or (self.dir / "courses" / f"{course.id}.yaml")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            path.with_suffix(path.suffix + ".bak").write_bytes(path.read_bytes())
+        path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
     def station(self, course_id: str, order: int) -> Station | None:
         c = self.courses.get(course_id)

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import yaml
 
+from .admin_extra import AdminExtra
 from .bale import inline_keyboard, reply_keyboard
 
 log = logging.getLogger(__name__)
@@ -19,14 +20,17 @@ MEDIA_FA = {"text": "متن", "photo": "عکس", "document": "فایل", "video"
 SEND_GAP = 0.06  # فاصله‌ی ارسال‌ها (حدود ۱۵ پیام در ثانیه) تا بله محدود نکند
 
 
-class AdminMixin:
+class AdminMixin(AdminExtra):
     # ── ورودی‌ها ──
     def admin_home(self, chat_id: int) -> None:
         self.db.set_state(chat_id)
         self.say(chat_id, "🛠 پنل مدیریت مهرمان", inline_keyboard([
             [("📊 گزارش هفته", "adm:stats:7"), ("📊 گزارش ماه", "adm:stats:30")],
-            [("➕ افزودن محتوای پشتیبان", "adm:addk"), ("➕ افزودن کاربرگ", "adm:addw")],
+            [("📚 ایستگاه‌ها و متن آن‌ها", "adm:sts"), ("➕ ایستگاه جدید", "adm:stnew")],
+            [("➕ افزودن کاربرگ", "adm:addw"), ("💳 دسترسی دوره‌ی کامل", "adm:paid")],
             [("📤 ارسال پیام به مخاطبان", "adm:bc"), ("👥 فهرست کاربران", "adm:users")],
+            [("⚙️ تنظیمات", "adm:set"), ("✏️ متن پیام‌ها", "adm:msgs")],
+            [("🎭 لحن و هویت", "adm:per"), ("➕ محتوای عمومی", "adm:addk")],
             [("📚 منابع / حذف", "adm:src"), ("🔄 بارگذاری مجدد", "adm:reload")],
             [("📁 افزودن دوره (فایل)", "adm:addc")]]))
 
@@ -52,6 +56,8 @@ class AdminMixin:
         act, _, rest = val.partition(":")
         if act == "home":
             return self.admin_home(chat_id)
+        if self.admin_callback_ext(chat_id, act, rest):
+            return
         if act == "stats":
             return self._admin_cmd(chat_id, "/stats", rest or "7")
         if act == "reload":
@@ -117,18 +123,21 @@ class AdminMixin:
     def admin_state_text(self, chat_id: int, text: str, state: str, data: dict) -> bool:
         if not self.is_admin(chat_id):
             return False
+        if self.admin_state_text_ext(chat_id, text, state, data):
+            return True
         if state == "adm_k":
             self._save_knowledge(chat_id, text, title=None)
             return True
         if state == "adm_w_title":
             data["title"] = text[:80]
             self.db.set_state(chat_id, "adm_w_steps", data)
-            self.say(chat_id, "حالا محتوای کاربرگ را بفرستید:\n• گام‌های تمرین به‌صورت متن (هر گام در یک خط)، و/یا\n"
-                     "• فایل کاربرگ (PDF/Word) یا عکس آن — چند فایل هم می‌شود.\nبعد «✅ ذخیره» را بزنید.")
+            self.say(chat_id, "حالا محتوای کاربرگ را بفرستید:\n• متن کامل کاربرگ (در یک یا چند پیام)، یا فایل Word آن با کپشن /text — "
+                     "ربات آن را به تمرین تعاملی با بازخورد تبدیل می‌کند؛ و/یا\n• فایل/عکس کاربرگ (بدون کپشن) که همان‌طور برای کاربر فرستاده می‌شود.\nبعد «✅ ذخیره» را بزنید.")
             return True
         if state == "adm_w_steps":
             steps = [re.sub(r"^\s*(\d+[.)\-]|[•\-*])\s*", "", l).strip() for l in text.splitlines()]
             data["steps"] = data.get("steps", []) + [s for s in steps if s]
+            data.setdefault("raw", []).append(text)
             self.db.set_state(chat_id, "adm_w_steps", data)
             self._ws_progress(chat_id, data)
             return True
@@ -173,7 +182,8 @@ class AdminMixin:
 
     def _ws_progress(self, chat_id: int, data: dict) -> None:
         steps, atts = data.get("steps", []), data.get("attachments", [])
-        body = "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1))
+        raw = "\n".join(data.get("raw", []))
+        body = f"(متن کاربرگ: {len(raw)} نویسه)" if raw else "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1))
         files = "، ".join(MEDIA_FA.get(a["kind"], a["kind"]) for a in atts)
         self.say(chat_id, f"📝 {data['title']}\n" + (f"\n{body}\n" if body else "")
                  + (f"\n📎 پیوست: {files}\n" if files else "")
@@ -236,26 +246,41 @@ class AdminMixin:
             return self.say(chat_id, "هنوز کاربری نیست.", inline_keyboard([BACK]))
         lines = [f"👥 کاربران ({len(users)} نفر) — نام | نام‌کاربری | شناسه | ایستگاه"]
         for u in sorted(users, key=lambda r: -(r["created_at"] or 0))[:200]:
-            lines.append(f"• {u['name'] or '-'} | " + (f"@{u['username']}" if u["username"] else "-")
+            lines.append(f"• {'💳 ' if u['paid'] else ''}{u['name'] or '-'} | " + (f"@{u['username']}" if u["username"] else "-")
                          + f" | {u['chat_id']} | {u['station_order'] if u['course_id'] else '-'}")
         self.say(chat_id, "\n".join(lines), inline_keyboard([BACK]))
 
     def _admin_ws_save(self, chat_id: int) -> None:
         state, data = self.db.state(chat_id)
-        if state not in ("adm_w_steps", "adm_w_confirm") or not (data.get("steps") or data.get("attachments")):
+        if state not in ("adm_w_steps", "adm_w_confirm") or not (data.get("steps") or data.get("attachments") or data.get("raw")):
             return self.admin_home(chat_id)
         c = self.content.default_course
         st = c.by_order(data["order"])
         n = len([w for w in self.content.worksheets.values() if w.station == st.id]) + 1
         wid = f"{st.id}-ws{n}"
-        doc = {"id": wid, "station": st.id, "title": data["title"], "minutes": 10, "steps": data.get("steps", [])}
+        raw = "\n".join(data.get("raw", [])).strip()
+        doc = {"id": wid, "station": st.id, "title": data["title"], "minutes": 10,
+               "steps": [] if raw else data.get("steps", [])}
+        if raw:
+            doc["source_text"] = raw
         if data.get("attachments"):
             doc["attachments"] = data["attachments"]
         d = self.cfg.content_dir / "worksheets"
         d.mkdir(parents=True, exist_ok=True)
         (d / f"{wid}.yaml").write_text(yaml.safe_dump(doc, allow_unicode=True, sort_keys=False), encoding="utf-8")
         self.db.set_state(chat_id)
-        self.say(chat_id, f"✅ کاربرگ برای «{st.name}» ذخیره شد.\n" + self._reload_text(), inline_keyboard([BACK]))
+        if raw:
+            self.save_worksheet_knowledge(wid, data["title"], st.order, raw)
+        self.say(chat_id, f"✅ کاربرگ برای «{st.name}» ذخیره شد.\n" + self._reload_text())
+        if raw:
+            self.say(chat_id, "⏳ در حال تبدیل متن به تمرین تعاملی…")
+            w = self.content.worksheets.get(wid)
+            ok = bool(w) and self.ensure_questions(w)
+            self.say(chat_id, "✅ تمرین تعاملی آماده شد؛ کاربر می‌تواند همین‌جا حلش کند و بازخورد بگیرد." if ok else
+                     "⚠️ تبدیل خودکار انجام نشد؛ بعداً از «ایستگاه‌ها ← کاربرگ‌ها» دوباره بسازید.",
+                     inline_keyboard([[("📝 کاربرگ‌های ایستگاه", f"adm:stw:{st.order}")], BACK]))
+        else:
+            self.say(chat_id, "می‌توانید ادامه دهید:", inline_keyboard([[("📝 کاربرگ‌های ایستگاه", f"adm:stw:{st.order}")], BACK]))
 
     def _save_knowledge(self, chat_id: int, body: str, title: str | None) -> None:
         first = body.strip().splitlines()[0][:40] if body.strip() else "منبع"

@@ -44,6 +44,7 @@ class Config:
         return self.referral_chat_ids[0] if self.referral_chat_ids else None
     timezone: str = "Asia/Tehran"
     daily_question_limit: int = 30
+    free_max_station: int = 5  # ایستگاه‌های ۱ تا این عدد رایگان؛ بالاتر فقط برای دارندگان دوره‌ی کامل
     min_retrieval_score: float = 1.2
     data_dir: Path = Path("./data")
     content_dir: Path = Path("./content")
@@ -66,6 +67,7 @@ class Config:
             referral_chat_ids=_ids(ref),
             timezone=g("TIMEZONE", "Asia/Tehran").strip(),
             daily_question_limit=int(g("DAILY_QUESTION_LIMIT", "30")),
+            free_max_station=int(g("FREE_MAX_STATION", "5")),
             min_retrieval_score=float(g("MIN_RETRIEVAL_SCORE", "1.2")),
             data_dir=Path(g("DATA_DIR", "./data")),
             content_dir=Path(g("CONTENT_DIR", "./content")),
