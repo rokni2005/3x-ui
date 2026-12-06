@@ -203,6 +203,10 @@ class Bot(AdminMixin, CourseMixin):
             return self.say(chat_id, self.m("ask_prompt"), MENU)
         if kind == "wsrun":
             return self.ws_start(chat_id, val)
+        if kind == "wsnext":
+            return self.ws_next(chat_id)
+        if kind == "wsagain":
+            return self.ws_again(chat_id)
         if kind == "wsfresh":
             return self.ws_start(chat_id, val, fresh=True)
         if kind == "summary":

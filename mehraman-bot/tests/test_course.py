@@ -105,6 +105,8 @@ def test_interactive_worksheet_run(env):
     bot.handle_update(cb(5, "wsrun:s03-int"))
     assert bot.db.state(5)[0] == "ws_run" and "(1/2)" in client.last(5)[1]
     bot.handle_update(msg(5, "پاسخ یک"))
+    assert "(2/2)" not in client.last(5)[1] and "wsnext" in str(client.last(5)[2])  # پرسش بعد خودکار نمی‌آید
+    bot.handle_update(cb(5, "wsnext:1"))
     assert "(2/2)" in client.last(5)[1]
     llm.reply = "بازخورد کاربرگ"
     bot.handle_update(cb(5, "wsskip:1"))
@@ -185,17 +187,27 @@ def test_worksheet_feedback_question_and_resume(env):
     onboard(bot, 5, station=3)
     _mk_ws(bot, 3)
     bot.handle_update(cb(5, "wsrun:s03-r"))
-    llm.reply = "[[A]]\nآفرین، نکته‌ی خوبی بود."
+    llm.reply = "[[A]]\nآفرین، نکته‌ی خوبی بود. چه زمانی پیش می‌آید؟"
     bot.handle_update(msg(5, "پاسخ اول من"))
-    assert any("نکته‌ی خوبی" in s[1] for s in client.sent if s[0] == 5) and "(2/3)" in client.last(5)[1]
-    llm.reply = "[[Q]]\nیعنی اینطور است."
+    assert "نکته‌ی خوبی" in client.last(5)[1] and "(2/3)" not in client.last(5)[1]
+    # گفتگو درباره‌ی همان پرسش: پرسش بعد نیامد، پرسشی هم از کاربرگ نیامد
+    n = len(client.sent)
+    llm.reply = "ادامه‌ی گفتگو درباره‌ی عصبانیت. کجا بیشتر پیش می‌آید؟"
+    bot.handle_update(msg(5, "مثلاً وقتی خسته‌ام عصبانی می‌شوم"))
+    bot.handle_update(msg(5, "آره دقیقاً"))
+    new = [s[1] for s in client.sent[n:] if s[0] == 5]
+    assert len(new) == 2 and not any("(2/3)" in t for t in new)
+    assert len(bot.db.get_partial(5, "s03-r")) == 1
+    bot.handle_update(msg(5, "بعدی"))  # کلمه‌ی «بعدی» = ادامه
+    assert "(2/3)" in client.last(5)[1]
+    llm.reply = "[[Q]]\nیعنی اینطور است. دیگر چه؟"
     bot.handle_update(msg(5, "منظور از این پرسش چیست؟"))
-    assert "(2/3)" in client.last(5)[1] and len(bot.db.get_partial(5, "s03-r")) == 1  # جلو نرفت
-    bot.handle_update(msg(5, "۴"))  # پاسخ عددی بدون مدل
+    assert "(2/3)" not in client.last(5)[1] and "wsagain" in str(client.last(5)[2])  # سؤال: جلو نرفت
+    assert len(bot.db.get_partial(5, "s03-r")) == 1
+    bot.handle_update(msg(5, "۴"))  # پاسخ عددی بدون مدل، مستقیم پرسش بعد
     assert "(3/3)" in client.last(5)[1]
     bot.handle_update(msg(5, "📝 تمرین امروز"))  # بیرون رفتن
-    assert bot.db.state(5)[0] == ""
-    assert "از پرسش 3" in str(client.last(5)[2])
+    assert bot.db.state(5)[0] == "" and "از پرسش 3" in str(client.last(5)[2])
     bot.handle_update(cb(5, "wsrun:s03-r"))
     assert "(3/3)" in client.last(5)[1] and "محفوظ" in client.sent[-2][1]
     bot.handle_update(cb(5, "wsfresh:s03-r"))

@@ -205,7 +205,7 @@ class CourseMixin:
         if len(answers) >= n:  # همه‌ی پرسش‌ها جواب داده شده ولی جمع‌بندی انجام نشده
             self.db.set_state(chat_id)
             return self._ws_feedback(chat_id, ws, answers)
-        self.db.set_state(chat_id, "ws_run", {"id": wid, "i": len(answers), "a": answers})
+        self.db.set_state(chat_id, "ws_run", {"id": wid, "i": len(answers), "a": answers, "phase": "ask"})
         if answers:
             self.say(chat_id, f"✍️ {ws.title}\nپاسخ‌های قبلی‌تان ({len(answers)} از {n}) محفوظ است؛ از پرسش {len(answers) + 1} ادامه می‌دهیم 🌿",
                      inline_keyboard([[("🔄 شروع از اول", f"wsfresh:{wid}")]]))
@@ -223,22 +223,79 @@ class CourseMixin:
         if not ws:
             self.db.set_state(chat_id)
             return self.say(chat_id, self.m("error"), self._menu())
-        i = len(data["a"])
         text = text.strip()
+        i = len(data["a"]) - (1 if data.get("phase") == "chat" else 0)  # پرسش جاری
+        if data.get("phase") == "chat":
+            return self._ws_chat(chat_id, ws, i, text, data)
         kind, reply, refer = self._ws_turn(chat_id, ws, i, text, data["a"])
-        if kind == "q":  # سؤال درباره‌ی کاربرگ: پاسخ بده و همان پرسش را دوباره بپرس
-            self.say(chat_id, reply, inline_keyboard([[("🤝 ارتباط با مشاور", "refer:start")]]) if refer else None)
-            return self._ws_ask(chat_id, ws, i)
+        refer_kb = [[("🤝 ارتباط با مشاور", "refer:start")]] if refer else []
+        if kind == "q":  # سؤال درباره‌ی کاربرگ: فقط پاسخ بده؛ پرسش بعدی را نفرست و پرسش فعلی را هم تحمیل نکن
+            return self.say(chat_id, reply, inline_keyboard(refer_kb + [[("📌 نمایش دوباره‌ی پرسش", "wsagain:1"), ("⏭ رد کردن", "wsskip:1")]]))
         data["a"].append(text)
         self.db.set_partial(chat_id, ws.id, data["a"])
-        if reply:
-            self.say(chat_id, reply, inline_keyboard([[("🤝 ارتباط با مشاور", "refer:start")]]) if refer else None)
+        if not reply:  # پاسخ عددی یا خطای مدل: بی‌صدا جلو برو
+            return self._ws_next(chat_id, ws, data)
+        data["phase"], data["chat"] = "chat", []
+        self.db.set_state(chat_id, "ws_run", data)
+        self.say(chat_id, reply, inline_keyboard(refer_kb + [[self._ws_next_button(ws, i)], [("⏸ ادامه بعداً", "wsquit:1")]]))
+
+    def _ws_next_button(self, ws: Worksheet, i: int):
+        return ("✅ پایان و جمع‌بندی", "wsnext:1") if i + 1 >= len(ws.questions) else (f"➡️ پرسش بعدی ({i + 2}/{len(ws.questions)})", "wsnext:1")
+
+    def ws_next(self, chat_id: int) -> None:
+        state, data = self.db.state(chat_id)
+        ws = self.content.worksheets.get(data.get("id", "")) if state == "ws_run" else None
+        if not ws:
+            return
+        data["phase"] = "ask"
+        data.pop("chat", None)
         self._ws_next(chat_id, ws, data)
 
+    def ws_again(self, chat_id: int) -> None:
+        state, data = self.db.state(chat_id)
+        ws = self.content.worksheets.get(data.get("id", "")) if state == "ws_run" else None
+        if ws and len(data["a"]) < len(ws.questions):
+            self._ws_ask(chat_id, ws, len(data["a"]))
+
+    NEXT_WORDS = {"بعدی", "ادامه", "برو بعدی", "سوال بعدی", "پرسش بعدی", "بریم بعدی", "next"}
+
+    def _ws_chat(self, chat_id: int, ws: Worksheet, i: int, text: str, data: dict) -> None:
+        """گفتگوی آزاد درباره‌ی همین پرسش، تا وقتی کاربر خودش «پرسش بعدی» را بزند."""
+        from .textutil import normalize
+        if normalize(text).strip(" .!؟?") in {normalize(w) for w in self.NEXT_WORDS}:
+            return self.ws_next(chat_id)
+        u = self.db.user(chat_id)
+        st = self.content.station_by_id(ws.station) or self._station(u)
+        hits = self.kb.search(f"{ws.questions[i]} {text}", k=3, boost_terms=(st.keywords if st else []),
+                              max_station=self.max_station(u), prefer_station=(st.order if st else None))
+        chat = data.setdefault("chat", [])
+        convo = "\n".join(f"کاربر: {c['u']}\nدستیار: {c['a']}" for c in chat[-3:])
+        prompt = build_user_prompt(
+            "کاربر هم‌اکنون در حال گفتگو درباره‌ی پاسخش به یک پرسش کاربرگ است. به پیام او پاسخ بده: روشن، گرم و کوتاه (حداکثر پنج جمله)، "
+            "هم‌راستا با مهارت‌های ایستگاه، و اگر لازم بود یک مثال یا جمله‌ی نمونه بده. پایان پاسخ یک پرسش ملایم و کوتاه درباره‌ی "
+            "همین موضوع باشد تا گفتگو ادامه پیدا کند. پرسش بعدیِ کاربرگ را نپرس و درباره‌ی رفتن به پرسش بعدی چیزی نگو.\n"
+            f"\n<متن_کاربرگ>\n{(ws.source_text or '')[:3500]}\n</متن_کاربرگ>\n"
+            f"\nپرسش کاربرگ: {ws.questions[i]}\nپاسخ کاربر به آن: {data['a'][i] if i < len(data['a']) else ''}\n"
+            f"\nگفتگوی اخیر:\n{convo or '-'}\n\nپیام کاربر: {text}", hits)
+        self.client.typing(chat_id)
+        refer = False
+        try:
+            out = self.llm.generate(self.sys_prompt(u, st), [Msg("user", prompt)], 900)
+            refer = REFER_MARK in out
+            out = out.replace(REFER_MARK, "").strip() or self.m("error")
+        except LLMError as e:
+            log.warning("LLM failed (ws chat): %s", e)
+            out = self.m("llm_error")
+        chat.append({"u": text[:600], "a": out[:900]})
+        data["chat"] = chat[-4:]
+        self.db.set_state(chat_id, "ws_run", data)
+        rows = ([[("🤝 ارتباط با مشاور", "refer:start")]] if refer else []) + [[self._ws_next_button(ws, i)], [("⏸ ادامه بعداً", "wsquit:1")]]
+        self.say(chat_id, out, inline_keyboard(rows))
+
     def _ws_turn(self, chat_id: int, ws: Worksheet, i: int, text: str, prev: list[str]):
-        """پیام کاربر در حین کاربرگ: پاسخ (بازخورد کوتاه) یا سؤال (پاسخ‌گویی). ← (kind, متن، ارجاع؟)"""
-        if re.fullmatch(r"[\d۰-۹٠-٩\s/.,٫]{1,8}", text):  # پاسخ عددی (نمره): فقط تأیید
-            return "a", "ثبت شد ✅", False
+        """پیام کاربر هنگام انتظار برای پاسخ پرسش: پاسخ (بازخورد کوتاه) یا سؤال. ← (kind, متن، ارجاع؟)"""
+        if re.fullmatch(r"[\d۰-۹٠-٩\s/.,٫]{1,8}", text):  # پاسخ عددی (نمره): بدون بازخورد، مستقیم پرسش بعد
+            return "a", "", False
         u = self.db.user(chat_id)
         st = self.content.station_by_id(ws.station) or self._station(u)
         hits = self.kb.search(f"{ws.questions[i]} {text}", k=3, boost_terms=(st.keywords if st else []),
@@ -247,9 +304,10 @@ class CourseMixin:
         prompt = build_user_prompt(
             "کاربر در حال حل یک کاربرگ دوره است و پیامی فرستاده. نخست تشخیص بده پیام او «پاسخ به پرسش فعلی» است یا «سؤال/درخواست توضیح» درباره‌ی کاربرگ یا مفهومی از دوره.\n"
             "• اگر پاسخ است: خط اول فقط [[A]] باشد، سپس بازخورد کوتاه (دو تا چهار جمله): از نکته‌ی مشخصی در پاسخ قدردانی کن؛ "
-            "اگر پاسخ کلی، ناقص یا خلاف مفهوم ایستگاه بود، ملایم و بدون سرزنش راهنمایی کن و در صورت نیاز یک جمله‌ی نمونه بده؛ "
-            "پرسش بعدی را خودت نپرس.\n"
-            "• اگر سؤال است: خط اول فقط [[Q]] باشد، سپس روشن و کوتاه پاسخ بده و در پایان بگو وقتی آماده بود پاسخ پرسش فعلی را بنویسد.\n"
+            "اگر پاسخ کلی، ناقص یا خلاف مفهوم ایستگاه بود، ملایم و بدون سرزنش راهنمایی کن و در صورت نیاز یک جمله‌ی نمونه بده. "
+            "بازخورد را با یک پرسش ملایم و کوتاه درباره‌ی همین پاسخ و تجربه‌ی خود کاربر تمام کن تا گفتگو ادامه پیدا کند؛ "
+            "پرسش بعدیِ کاربرگ را نپرس.\n"
+            "• اگر سؤال است: خط اول فقط [[Q]] باشد، سپس روشن و کوتاه پاسخ بده و با یک پرسش ملایم درباره‌ی همین موضوع تمام کن؛ پرسش‌های کاربرگ را نپرس.\n"
             f"\n<متن_کاربرگ>\n{(ws.source_text or '')[:4500]}\n</متن_کاربرگ>\n"
             f"\nپاسخ‌های اخیر:\n{recent or '-'}\n\nپرسش فعلی ({i + 1}/{len(ws.questions)}): {ws.questions[i]}\n\nپیام کاربر: {text}", hits)
         self.client.typing(chat_id)
@@ -261,7 +319,7 @@ class CourseMixin:
         refer = REFER_MARK in out
         kind = "q" if "[[Q]]" in out else "a"
         out = out.replace(REFER_MARK, "").replace("[[Q]]", "").replace("[[A]]", "").strip()
-        if kind == "q" and not out:
+        if not out:
             return "a", "", False
         return kind, out, refer
 
@@ -270,6 +328,8 @@ class CourseMixin:
         ws = self.content.worksheets.get(data.get("id", "")) if state == "ws_run" else None
         if not ws:
             return
+        if data.get("phase") == "chat":
+            return self.ws_next(chat_id)
         data["a"].append("")
         self.db.set_partial(chat_id, ws.id, data["a"])
         self._ws_next(chat_id, ws, data)
